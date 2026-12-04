@@ -4,4 +4,5 @@
 Justfile
 README.md
 build.log
+docs
 example
