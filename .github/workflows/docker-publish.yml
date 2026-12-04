@@ -1,0 +1,185 @@
+name: Build & Publish Multi-Arch Docker Image
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Image tag to publish (defaults to UTC YYYYMMDD)"
+        required: false
+        default: ""
+        type: string
+      push_latest:
+        description: "Also update the :latest tag"
+        required: false
+        default: true
+        type: boolean
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: docker.io/seerich/cppdev
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      push_latest: ${{ steps.meta.outputs.push_latest }}
+    steps:
+      - name: Resolve image tag
+        id: meta
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            tag="${{ inputs.tag }}"
+            push_latest="${{ inputs.push_latest }}"
+          else
+            tag="${GITHUB_REF_NAME#v}"
+            push_latest="true"
+          fi
+          if [ -z "${tag}" ]; then
+            tag="$(date -u +%Y%m%d)"
+          fi
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "push_latest=${push_latest}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved tag=${tag}, push_latest=${push_latest}"
+
+  build:
+    needs: prepare
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free runner disk space
+        run: |
+          echo "=== Disk before cleanup ==="
+          df -h
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/share/boost \
+            /usr/local/lib/android \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/chromium \
+            /usr/local/julia* \
+            /usr/share/swift || true
+          docker system prune -af || true
+          echo "=== Disk after cleanup ==="
+          df -h
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push native image by digest (${{ matrix.platform }})
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=registry,ref=${{ env.IMAGE }}:buildcache-${{ matrix.arch }}
+          cache-to: type=registry,ref=${{ env.IMAGE }}:buildcache-${{ matrix.arch }},mode=max
+          provenance: mode=max
+          sbom: false
+
+      - name: Verify pushed native image (${{ matrix.platform }})
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            --cap-add=SYS_PTRACE \
+            --security-opt seccomp=unconfined \
+            -v "${GITHUB_WORKSPACE}/example:/work" \
+            -w /work \
+            "${IMAGE}@${DIGEST}" \
+            bash -euxc '
+              uname -m
+              make clean && make run && make check && make clean
+              mkdir -p /tmp/cmake-smoke
+              printf "cmake_minimum_required(VERSION 4.0)\nproject(smoke LANGUAGES CXX)\nset(CMAKE_CXX_STANDARD 26)\nadd_executable(smoke /work/main.cpp)\n" > /tmp/cmake-smoke/CMakeLists.txt
+              cmake -S /tmp/cmake-smoke -B /tmp/cmake-smoke/build -G Ninja -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=mold
+              cmake --build /tmp/cmake-smoke/build
+              /tmp/cmake-smoke/build/smoke
+              rm -rf /tmp/cmake-smoke
+            '
+
+      - name: Export image digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p /tmp/digests
+          touch "/tmp/digests/${DIGEST#sha256:}"
+
+      - name: Upload digest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download image digests
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Create and push multi-arch manifest list
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PUSH_LATEST: ${{ needs.prepare.outputs.push_latest }}
+        run: |
+          set -euo pipefail
+          cd /tmp/digests
+          tags=(-t "${IMAGE}:${TAG}")
+          if [ "${PUSH_LATEST}" = "true" ]; then
+            tags+=(-t "${IMAGE}:latest")
+          fi
+          sources=()
+          for d in *; do
+            sources+=("${IMAGE}@sha256:${d}")
+          done
+          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
+
+      - name: Inspect published multi-arch manifest
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          docker buildx imagetools inspect "${IMAGE}:${TAG}"
